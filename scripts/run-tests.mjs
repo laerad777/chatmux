@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
-const TEST_FILE_PATTERN = /\.(?:test|spec)\.(?:js|ts|tsx)$/;
+const TEST_FILE_PATTERN = /\.(?:test|spec)\.(?:m?js|ts|tsx)$/;
 const SKIPPED_DIRECTORIES = new Set(['dist', 'dist-server', 'node_modules']);
 
 function meetsMinimumNodeVersion() {
