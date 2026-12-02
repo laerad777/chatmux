@@ -42,7 +42,8 @@ type ShellIncomingMessage = {
 type PtySessionEntry = {
   pty: IPty;
   ws: WebSocket | null;
-  buffer: Array<{ seq: number; data: string }>;
+  buffer: Array<{ seq: number; data: string; bytes: number }>;
+  bufferedBytes: number;
   /** Sequence number of the newest PTY chunk ever produced for this session. */
   lastSeq: number;
   timeoutId: NodeJS.Timeout | null;
@@ -54,6 +55,8 @@ type PtySessionEntry = {
 const ptySessionsMap = new Map<string, PtySessionEntry>();
 const PTY_SESSION_TIMEOUT = 30 * 60 * 1000;
 const SHELL_URL_PARSE_BUFFER_LIMIT = 32768;
+const MAX_REPLAY_BYTES = 1024 * 1024;
+const MAX_ANNOUNCED_AUTH_URLS = 256;
 
 export type ShellAttachDiagnostic = Readonly<{
   code: 'attach_refused_identity' | 'attach_refused_protected';
@@ -143,18 +146,9 @@ function hasOwn(value: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(value, key);
 }
 
-function shellQuote(value: string): string {
-  if (os.platform() === 'win32') return `'${value.replaceAll("'", "''")}'`;
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
-
-function buildTypedAttachCommand(tmux: {
-  socketPath: string;
-  sessionId: string;
-  windowId: string;
-  paneId: string;
-}): string {
-  return `tmux -S ${shellQuote(tmux.socketPath)} select-window -t ${shellQuote(tmux.windowId)} \\; select-pane -t ${shellQuote(tmux.paneId)} \\; attach-session -t ${shellQuote(tmux.sessionId)}`;
+function buildTypedAttachArgs(tmux: TmuxPaneIdentity): string[] {
+  return ['-S', tmux.socketPath, 'select-window', '-t', tmux.windowId, ';',
+    'select-pane', '-t', tmux.paneId, ';', 'attach-session', '-t', tmux.sessionId];
 }
 async function readTmuxSessionName(
   tmux: { socketPath: string; paneId: string },
@@ -224,7 +218,7 @@ async function assertAttachTarget(
   data: ShellIncomingMessage,
   dependencies: ShellWebSocketDependencies,
   emitDiagnostic: (code: ShellAttachDiagnostic['code'], provider: string) => void,
-): Promise<{ command: string; provider: string; attachOnlyTmux?: { socketPath: string; sessionId: string; windowId: string; paneId: string } }> {
+): Promise<{ args: string[]; provider: string; attachOnlyTmux?: TmuxPaneIdentity }> {
   if (data.targetClass !== 'local-agent' && data.targetClass !== 'attach-only') {
     throw new Error('Invalid typed attach target class.');
   }
@@ -241,7 +235,7 @@ async function assertAttachTarget(
         emitDiagnostic,
         target.tmuxName,
       );
-      return { command: buildTypedAttachCommand(target.tmux), provider: target.kind };
+      return { args: buildTypedAttachArgs(target.tmux), provider: target.kind };
     }
 
     const readIdentity = dependencies.readTmuxPaneIdentity;
@@ -250,7 +244,7 @@ async function assertAttachTarget(
     const tmux = readIdentity(data.tmux);
     await assertIdentity(tmux);
     await assertNotProtectedAttachTarget(tmux, 'attach-only', dependencies, emitDiagnostic);
-    return { command: buildTypedAttachCommand(tmux), provider: 'attach-only', attachOnlyTmux: tmux };
+    return { args: buildTypedAttachArgs(tmux), provider: 'attach-only', attachOnlyTmux: tmux };
   } catch (error) {
     if (error instanceof Error && error.message.includes('protected')) throw error;
     emitDiagnostic('attach_refused_identity', data.targetClass);
@@ -503,10 +497,9 @@ export function handleShellConnection(
 
         // Key by a hash of the complete server-selected command so reconnects
         // cannot cross a capability or plain-shell command boundary.
-        const commandSuffix =
-          typedAttach || (isPlainShell && initialCommand)
-            ? `_cmd_${createHash('sha256').update(typedAttach?.command ?? initialCommand).digest('hex').slice(0, 16)}`
-            : '';
+        const commandSuffix = typedAttach
+          ? `_tmux_${createHash('sha256').update(JSON.stringify(typedAttach.args)).digest('hex').slice(0, 16)}`
+          : initialCommand ? `_cmd_${createHash('sha256').update(initialCommand).digest('hex').slice(0, 16)}` : '';
         ptySessionKey = `${projectPath}_${sessionId ?? 'default'}${commandSuffix}`;
 
         const currentSession = ptySessionsMap.get(ptySessionKey);
@@ -589,11 +582,10 @@ export function handleShellConnection(
           return;
         }
 
-        const shellCommand = typedAttach?.command ?? buildShellCommand(data, connectionDependencies);
         const resumeSessionId = isPlainShell ? '' : resolveResumeSessionId(data, connectionDependencies);
-        const shell = os.platform() === 'win32' ? 'powershell.exe' : 'bash';
-        const shellArgs =
-          os.platform() === 'win32' ? ['-Command', shellCommand] : ['-c', shellCommand];
+        const windows = os.platform() === 'win32';
+        const executable = typedAttach ? 'tmux' : windows ? 'powershell.exe' : 'bash';
+        const args = typedAttach?.args ?? [windows ? '-Command' : '-c', buildShellCommand(data, connectionDependencies)];
         const termCols = readTerminalDimension(data.cols, 80);
         const termRows = readTerminalDimension(data.rows, 24);
         if (termCols === null || termRows === null) {
@@ -602,7 +594,7 @@ export function handleShellConnection(
         }
         const prioritizedPath = prioritizeUserNpmGlobalBin(process.env);
 
-        shellProcess = (connectionDependencies.spawn ?? pty.spawn)(shell, shellArgs, {
+        shellProcess = (connectionDependencies.spawn ?? pty.spawn)(executable, args, {
           name: 'xterm-256color',
           cols: termCols,
           rows: termRows,
@@ -621,6 +613,7 @@ export function handleShellConnection(
           pty: shellProcess,
           ws,
           buffer: [],
+          bufferedBytes: 0,
           lastSeq: 0,
           timeoutId: null,
           projectPath,
@@ -652,10 +645,16 @@ export function handleShellConnection(
 
           session.lastSeq += 1;
           const seq = session.lastSeq;
-          if (session.buffer.length >= 5000) {
-            session.buffer.shift();
+          const bytes = Buffer.byteLength(chunk);
+          // Keep a contiguous suffix for seq-based resume. An oversized live
+          // frame creates a replay gap, so no older chunk may survive it.
+          while (session.buffer.length && (session.buffer.length >= 5000 || session.bufferedBytes + bytes > MAX_REPLAY_BYTES)) {
+            session.bufferedBytes -= session.buffer.shift()!.bytes;
           }
-          session.buffer.push({ seq, data: chunk });
+          if (bytes <= MAX_REPLAY_BYTES) {
+            session.buffer.push({ seq, data: chunk, bytes });
+            session.bufferedBytes += bytes;
+          }
 
           if (session.ws && session.ws.readyState === WebSocket.OPEN) {
             let outputData = chunk;
@@ -675,6 +674,9 @@ export function handleShellConnection(
 
               const isNewUrl = !announcedAuthUrls.has(normalizedUrl);
               if (isNewUrl) {
+                if (announcedAuthUrls.size === MAX_ANNOUNCED_AUTH_URLS) {
+                  announcedAuthUrls.delete(announcedAuthUrls.values().next().value!);
+                }
                 announcedAuthUrls.add(normalizedUrl);
                 session.ws?.send(
                   JSON.stringify({
