@@ -15,7 +15,8 @@ import {
   type ShellWebSocketDependencies,
 } from '../services/shell-websocket.service.js';
 
-const tmux = { socketPath: '/tmp/tmux.sock', sessionId: '$1', windowId: '@2', paneId: '%3' };
+const tmux = { socketPath: "/tmp/it's a socket", sessionId: '$1', windowId: '@2', paneId: '%3' };
+const expectedAttach = ['tmux', '-S', tmux.socketPath, 'select-window', '-t', '@2', ';', 'select-pane', '-t', '%3', ';', 'attach-session', '-t', '$1'];
 
 class FakeWebSocket extends EventEmitter {
   static readonly OPEN = 1;
@@ -106,19 +107,20 @@ test('typed attach uses the server-built exact argv', async () => {
   const commands: string[][] = [];
   const ws = new FakeWebSocket();
   handleShellConnection(ws as never, dependencies({
-    spawn: ((_shell: string, args: string[]) => { commands.push(args); return fakePty(); }) as never,
+    spawn: ((file: string, args: string[]) => { commands.push([file, ...args]); return fakePty(); }) as never,
     assertFreshExternalTmuxTarget: async () => createVerifiedTmuxActionTarget(tmux, { pid: 9, startedAtMs: 1 }, 'claude', 'agent'),
   }));
   await sendInit(ws, { shellProtocolVersion: SHELL_PROTOCOL_VERSION, mode: 'typed-attach', targetClass: 'local-agent', tmux, process: { pid: 9, startedAtMs: 1 } });
-  assert.deepEqual(commands, [['-c', "tmux -S '/tmp/tmux.sock' select-window -t '@2' \\; select-pane -t '%3' \\; attach-session -t '$1'"]]);
+  assert.deepEqual(commands, [expectedAttach]);
 });
 
 test('plain shell preserves its command after protocol negotiation', async () => {
   const commands: string[][] = [];
   const ws = new FakeWebSocket();
-  handleShellConnection(ws as never, dependencies({ spawn: ((_shell: string, args: string[]) => { commands.push(args); return fakePty(); }) as never }));
+  handleShellConnection(ws as never, dependencies({ spawn: ((file: string, args: string[]) => { commands.push([file, ...args]); return fakePty(); }) as never }));
   await sendInit(ws, { shellProtocolVersion: SHELL_PROTOCOL_VERSION, mode: 'plain-shell', initialCommand: 'npx task-master init' });
-  assert.deepEqual(commands, [['-c', 'npx task-master init']]);
+  const shell = process.platform === 'win32' ? ['powershell.exe', '-Command'] : ['bash', '-c'];
+  assert.deepEqual(commands, [[...shell, 'npx task-master init']]);
 });
 
 test('attach capabilities bind issuer state, principal, pane, expiry, and pane generation', async () => {
@@ -254,7 +256,7 @@ test('attach-only uses a valid capability with a matching generation to spawn th
     attachCapabilities: capabilities,
     assertTmuxPaneIdentity: async () => undefined,
     readTmuxSessionName: async () => 'external',
-    spawn: ((_shell: string, args: string[]) => { commands.push(args); return fakePty(); }) as never,
+    spawn: ((file: string, args: string[]) => { commands.push([file, ...args]); return fakePty(); }) as never,
   }));
   await sendInit(ws, {
     shellProtocolVersion: SHELL_PROTOCOL_VERSION,
@@ -264,7 +266,7 @@ test('attach-only uses a valid capability with a matching generation to spawn th
     tmux,
     capability,
   });
-  assert.deepEqual(commands, [['-c', "tmux -S '/tmp/tmux.sock' select-window -t '@2' \\; select-pane -t '%3' \\; attach-session -t '$1'"]]);
+  assert.deepEqual(commands, [expectedAttach]);
 });
 test('attach-only permits a server hosted outside tmux', async () => {
   const capabilities = createAttachCapabilityService({ readPaneGeneration: async () => '101' });
@@ -733,7 +735,7 @@ test('attach refusal diagnostics contain only code, provider, and count', async 
   }));
   await sendInit(ws, { shellProtocolVersion: SHELL_PROTOCOL_VERSION, mode: 'typed-attach', targetClass: 'local-agent', tmux, process: { pid: 9, startedAtMs: 1 } });
   assert.deepEqual(diagnostics, [{ code: 'attach_refused_protected', provider: 'claude', count: 1 }]);
-  assert.equal(JSON.stringify(diagnostics).includes('/tmp/tmux.sock'), false);
+  assert.equal(JSON.stringify(diagnostics).includes(tmux.socketPath), false);
   assert.equal(JSON.stringify(diagnostics).includes('company-secret'), false);
 });
 test('client source contains no tmux attach command string', () => {
@@ -744,4 +746,52 @@ test('client source contains no tmux attach command string', () => {
     const source = fs.readFileSync(path.join(sourceRoot, relativePath), 'utf8');
     assert.equal(/\btmux\s+attach(?:-session)?\b/.test(source), false, relativePath);
   }
+});
+
+test('replay evicts complete chunks by UTF-8 bytes without losing live output or resuming across a gap', async () => {
+  let output!: (chunk: string) => void;
+  const base = dependencies({ spawn: (() => ({ ...fakePty(), onData: (listener: typeof output) => { output = listener; } })) as never });
+  const init = { shellProtocolVersion: SHELL_PROTOCOL_VERSION, mode: 'plain-shell', sessionId: 'replay-byte-budget' };
+  async function connect(lastSeq: number) {
+    const ws = new FakeWebSocket();
+    handleShellConnection(ws as never, base);
+    await sendInit(ws, { ...init, lastSeq });
+    return ws.sent;
+  }
+  const live = await connect(0);
+  const budget = 1024 * 1024;
+  output('x');
+  output('é'.repeat(budget / 2));
+  const trimmed = await connect(0);
+  assert.equal(JSON.parse(trimmed[0]!).mode, 'redraw');
+  assert.deepEqual(trimmed.map((frame) => JSON.parse(frame).seq).filter(Boolean), [2]);
+  const oversized = 'x'.repeat(budget + 1);
+  output(oversized);
+  assert.equal(JSON.parse(trimmed.at(-1)!).data, oversized);
+  const empty = await connect(2);
+  assert.equal(JSON.parse(empty[0]!).mode, 'redraw');
+  assert.equal(empty.some((frame) => JSON.parse(frame).seq), false);
+  output('next');
+  const resumed = await connect(3);
+  assert.equal(JSON.parse(resumed[0]!).mode, 'resume');
+  assert.deepEqual(JSON.parse(resumed[1]!), { type: 'output', data: 'next', seq: 4 });
+  assert.deepEqual(live.map((frame) => JSON.parse(frame).seq).filter(Boolean), [1, 2]);
+});
+
+test('auth URL deduplication bounds its history but still suppresses recent repeats', async () => {
+  let output!: (chunk: string) => void;
+  const ws = new FakeWebSocket();
+  handleShellConnection(ws as never, dependencies({
+    spawn: (() => ({ ...fakePty(), onData: (listener: typeof output) => { output = listener; } })) as never,
+    extractUrlsFromText: (text) => [text.trimEnd().split('\n').at(-1)!],
+    normalizeDetectedUrl: (url) => url,
+  }));
+  await sendInit(ws, { shellProtocolVersion: SHELL_PROTOCOL_VERSION, mode: 'plain-shell', sessionId: 'bounded-auth-urls' });
+  const announce = (id: number) => output(`https://example.invalid/login/${id}\n`);
+  for (let id = 0; id <= 256; id++) announce(id);
+  const next = ws.sent.length;
+  announce(256);
+  announce(0);
+  const announcements = ws.sent.slice(next).map((frame) => JSON.parse(frame)).filter((frame) => frame.type === 'auth_url');
+  assert.deepEqual(announcements.map((frame) => frame.url), ['https://example.invalid/login/0']);
 });
