@@ -38,8 +38,7 @@ function extractUrlsFromText(value = '') {
         let j = i + 1;
         while (j < lines.length) {
             const continuation = lines[j].trim();
-            if (!continuation) break;
-            if (!continuationRegex.test(continuation)) break;
+            if (/^https?:\/\//i.test(continuation) || !continuationRegex.test(continuation)) break;
             combined += continuation;
             j++;
         }
